@@ -11,15 +11,26 @@
 #   5. 输出每组的富集结果到各自子目录
 # =============================================================================
 
-# 强制只使用 conda 环境的 R 库
+# =============================================================================
+# 库路径：优先用 Rscript 自身所属环境的库
+#
+# 5_gsea 由 snakemake 调分析环境的 Rscript，但 CONDA_PREFIX 未必等于这个环境：
+# 从激活了别的 conda 环境的 shell 启动 Streamlit、或手动跑 snakemake 时，它指向
+# 那个环境，其 lib/R/library 里的同名 clusterProfiler / AnnotationDbi 会把本环境的
+# 盖住（org.*.db 要么不在那里，要么依赖版本更低）。原来用 .libPaths(conda_r_lib)
+# 整体替换，等于把 CONDA_PREFIX 库排到最前，正好落进这个坑。
+# 现在只有 CONDA_PREFIX 确实是当前 R 的前缀时才前置，否则只作补充。
+# =============================================================================
+r_prefix <- dirname(dirname(R.home()))   # <prefix>/lib/R -> <prefix>
+r_libs <- .libPaths()
 conda_prefix <- Sys.getenv("CONDA_PREFIX")
-if (nchar(conda_prefix) > 0) {
-  conda_r_lib <- file.path(conda_prefix, "lib", "R", "library")
-  if (dir.exists(conda_r_lib)) {
-    .libPaths(conda_r_lib)
-    cat("R library path set to conda env:", conda_r_lib, "\n")
-  }
+conda_r_lib <- if (nchar(conda_prefix) > 0) file.path(conda_prefix, "lib", "R", "library") else ""
+if (dir.exists(conda_r_lib)) {
+  same_prefix <- identical(normalizePath(conda_prefix, mustWork = FALSE),
+                           normalizePath(r_prefix, mustWork = FALSE))
+  .libPaths(unique(if (same_prefix) c(conda_r_lib, r_libs) else c(r_libs, conda_r_lib)))
 }
+cat("R library path:", paste(.libPaths(), collapse = " | "), "\n")
 
 suppressPackageStartupMessages({
   library(optparse)
@@ -181,6 +192,12 @@ if (is.null(orgdb)) {
     cat("提示: 无 OrgDb，GO 富集将使用自建 TERM2GENE 基因集（enricher）\n")
   } else {
     cat("警告: OrgDb 不可用，且未配置 term2gene 基因集，GO 富集将被跳过\n")
+    cat("      当前 R 库:", paste(.libPaths(), collapse = " | "), "\n")
+    if (!is.null(orgdb_name) && nzchar(orgdb_name)) {
+      cat(sprintf("      安装: Rscript -e 'BiocManager::install(\"%s\", lib=\"%s\")'\n",
+                  orgdb_name, .libPaths()[1]))
+      cat("      也可在网页「物种注释 → OrgDb 构建 / ID 映射」里装（装到分析环境同一个库）\n")
+    }
   }
 }
 
