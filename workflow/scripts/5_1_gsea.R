@@ -12,24 +12,27 @@
 # =============================================================================
 
 # =============================================================================
-# 库路径：优先用 Rscript 自身所属环境的库
+# 库路径：把本 Rscript 所属环境的库固定排第一
 #
-# 5_gsea 由 snakemake 调分析环境的 Rscript，但 CONDA_PREFIX 未必等于这个环境：
-# 从激活了别的 conda 环境的 shell 启动 Streamlit、或手动跑 snakemake 时，它指向
-# 那个环境，其 lib/R/library 里的同名 clusterProfiler / AnnotationDbi 会把本环境的
-# 盖住（org.*.db 要么不在那里，要么依赖版本更低）。原来用 .libPaths(conda_r_lib)
-# 整体替换，等于把 CONDA_PREFIX 库排到最前，正好落进这个坑。
-# 现在只有 CONDA_PREFIX 确实是当前 R 的前缀时才前置，否则只作补充。
+# 5_gsea 由 snakemake 调分析环境的 Rscript。只要宿主 shell 设了 R_LIBS /
+# R_LIBS_USER（例如沿用别人 ~/R/library 的老配置），.libPaths() 就会把它排在
+# 分析环境库前面。那个库里若有同名 org.*.db，enrichGO 会“成功但全空”：
+# 不报错、三张 GO 表都只有 No significant enrichment，KEGG 却照常出通路。
+# 所以这里无条件把 <prefix>/lib/R/library 提到最前，其余库按原序保留作补充；
+# CONDA_PREFIX 指向别的环境时不再前置，只在末尾兜底。
 # =============================================================================
 r_prefix <- dirname(dirname(R.home()))   # <prefix>/lib/R -> <prefix>
+r_self_lib <- file.path(r_prefix, "lib", "R", "library")
 r_libs <- .libPaths()
 conda_prefix <- Sys.getenv("CONDA_PREFIX")
 conda_r_lib <- if (nchar(conda_prefix) > 0) file.path(conda_prefix, "lib", "R", "library") else ""
-if (dir.exists(conda_r_lib)) {
-  same_prefix <- identical(normalizePath(conda_prefix, mustWork = FALSE),
-                           normalizePath(r_prefix, mustWork = FALSE))
-  .libPaths(unique(if (same_prefix) c(conda_r_lib, r_libs) else c(r_libs, conda_r_lib)))
+extra <- character(0)
+if (dir.exists(conda_r_lib) &&
+    !identical(normalizePath(conda_r_lib, mustWork = FALSE),
+               normalizePath(r_self_lib, mustWork = FALSE))) {
+  extra <- conda_r_lib
 }
+.libPaths(unique(c(r_self_lib, r_libs, extra)))
 cat("R library path:", paste(.libPaths(), collapse = " | "), "\n")
 
 suppressPackageStartupMessages({
@@ -176,6 +179,23 @@ if (is.null(orgdb_name) || orgdb_name == "") {
 orgdb <- NULL
 if (!is.null(orgdb_name) && nzchar(orgdb_name)) {
   cat("Using OrgDb:", orgdb_name, "\n")
+  # 同名包可能散在多个库里，library() 只认第一个命中的那份。GO 全空而 KEGG
+  # 正常时，首先怀疑加载到了残缺/过旧的包，所以把每份的版本都打出来。
+  orgdb_hits <- character(0)
+  for (lib in .libPaths()) {
+    desc <- file.path(lib, orgdb_name, "DESCRIPTION")
+    if (!file.exists(desc)) next
+    v <- grep("^Version:", readLines(desc, warn = FALSE), value = TRUE)
+    orgdb_hits <- c(orgdb_hits, sprintf("%s @ %s",
+                                        if (length(v)) sub("^Version:[[:space:]]*", "", v[1]) else "?",
+                                        lib))
+  }
+  if (length(orgdb_hits) > 1) {
+    cat("  多个库都有", orgdb_name, ":", paste(orgdb_hits, collapse = " | "),
+        "（实际加载", orgdb_hits[1], "）\n")
+  } else if (length(orgdb_hits) == 1) {
+    cat("  版本:", orgdb_hits[1], "\n")
+  }
   orgdb_ok <- tryCatch({
     suppressWarnings(library(orgdb_name, character.only = TRUE))
     TRUE

@@ -1,16 +1,22 @@
 #!/usr/bin/env Rscript
 
-# 优先使用 conda 环境的 R 库，如果不存在则回退到 renv/系统库
-# 这解决了 "undefined symbol: R_getRegisteredNamespace" 等版本不兼容错误
+# 库路径：把本 Rscript 所属环境的库固定排第一
+#
+# 不能直接前置 CONDA_PREFIX 的库：从激活了别的 conda 环境的 shell 启动、或宿主设了
+# R_LIBS/R_LIBS_USER 时，它的 lib/R/library 会盖住分析环境自带的 TxDb/OrgDb，
+# 要么加载失败，要么静默用到旧版注释。这里以 R.home() 推出的 prefix 为准。
+r_prefix <- dirname(dirname(R.home()))   # <prefix>/lib/R -> <prefix>
+r_self_lib <- file.path(r_prefix, "lib", "R", "library")
 conda_prefix <- Sys.getenv("CONDA_PREFIX")
-if (nchar(conda_prefix) > 0) {
-  conda_r_lib <- file.path(conda_prefix, "lib", "R", "library")
-  if (dir.exists(conda_r_lib)) {
-    # 将 conda 库添加到搜索路径首位，但保留其他路径作为回退
-    .libPaths(c(conda_r_lib, .libPaths()))
-    cat("R library path prioritized conda env:", conda_r_lib, "\n")
-  }
+conda_r_lib <- if (nchar(conda_prefix) > 0) file.path(conda_prefix, "lib", "R", "library") else ""
+extra <- character(0)
+if (dir.exists(conda_r_lib) &&
+    !identical(normalizePath(conda_r_lib, mustWork = FALSE),
+               normalizePath(r_self_lib, mustWork = FALSE))) {
+  extra <- conda_r_lib
 }
+.libPaths(unique(c(r_self_lib, .libPaths(), extra)))
+cat("R library path:", paste(.libPaths(), collapse = " | "), "\n")
 
 # 所有包由 conda 环境或 workflow/env/install_R_packages.R 预先安装
 # 不在运行时动态安装，确保跨服务器版本一致
