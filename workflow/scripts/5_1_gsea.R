@@ -245,6 +245,71 @@ kegg_org <- if (startsWith(species_lower, "tair") || species_lower == "at" || sp
 }
 cat("KEGG organism code:", if (is.null(kegg_org)) "无" else kegg_org, "\n")
 
+# =============================================================================
+# KEGG 注释：一次抓下来，所有重复组复用
+#
+# enrichKEGG 每组都走 R 的 download.file 去 rest.kegg.jp：同一进程内虽然能命中
+# 临时缓存，但网络抖一下就抛 "cannot open the connection"，那一组 KEGG 直接变空。
+# 这里改为开跑前先落盘：优先 curl（带重试），失败再退回 R，之后各组只读本地。
+# =============================================================================
+load_kegg <- function(org, cache_dir = file.path(tempdir(), "chipseq_kegg")) {
+  dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+  fetch <- function(url, dest) {
+    if (file.exists(dest) && file.info(dest)$size > 0) return(TRUE)
+    tmp <- paste0(dest, ".part")
+    ok <- FALSE
+    curl_bin <- Sys.which("curl")
+    if (nzchar(curl_bin)) {
+      st <- suppressWarnings(system2(curl_bin,
+              c("-sS", "--retry", "3", "--retry-delay", "2", "--max-time", "180",
+                "-o", shQuote(tmp), shQuote(url)), stdout = FALSE, stderr = FALSE))
+      ok <- identical(as.integer(st), 0L) && file.exists(tmp) && file.info(tmp)$size > 0
+    }
+    if (!ok) {
+      ok <- tryCatch({
+        utils::download.file(url, tmp, quiet = TRUE, method = "libcurl")
+        file.exists(tmp) && file.info(tmp)$size > 0
+      }, error = function(e) FALSE, warning = function(w) FALSE)
+    }
+    if (ok) file.rename(tmp, dest)
+    else if (file.exists(tmp)) file.remove(tmp)
+    ok
+  }
+
+  f_link <- file.path(cache_dir, paste0(org, "_link.tsv"))
+  f_list <- file.path(cache_dir, paste0(org, "_list.tsv"))
+  if (!fetch(sprintf("https://rest.kegg.jp/link/%s/pathway", org), f_link) ||
+      !fetch(sprintf("https://rest.kegg.jp/list/pathway/%s", org), f_list)) {
+    stop("无法从 rest.kegg.jp 获取 ", org, " 的通路注释（网络或代理问题）")
+  }
+
+  link <- read.delim(f_link, header = FALSE, stringsAsFactors = FALSE, quote = "")
+  lst  <- read.delim(f_list, header = FALSE, stringsAsFactors = FALSE, quote = "")
+  # link 两列的方向不固定（path:ath00010 / ath:AT1G01090 谁在前都可能），按内容判断
+  col1_is_path <- mean(grepl("^path:", link[[1]])) > 0.5
+  term <- if (col1_is_path) link[[1]] else link[[2]]
+  gene <- if (col1_is_path) link[[2]] else link[[1]]
+  t2g <- unique(data.frame(term = sub("^path:", "", term),
+                           gene = sub(paste0("^", org, ":"), "", gene),
+                           stringsAsFactors = FALSE))
+  t2n <- data.frame(term = sub("^path:", "", lst[[1]]),
+                    name = sub(" - .*$", "", lst[[2]]),
+                    stringsAsFactors = FALSE)
+  list(t2g = t2g, t2n = t2n)
+}
+
+kegg_data <- NULL
+if (opt$run_kegg && !is.null(kegg_org)) {
+  kegg_data <- tryCatch(load_kegg(kegg_org), error = function(e) {
+    cat("警告: KEGG 注释下载失败:", conditionMessage(e), "\n")
+    NULL
+  })
+  if (!is.null(kegg_data)) {
+    cat(sprintf("KEGG 注释就绪: %d 条通路, %d 个基因\n",
+                length(unique(kegg_data$t2g$term)), length(unique(kegg_data$t2g$gene))))
+  }
+}
+
 # enrichGO 的 keyType（TAIR 用 TAIR ID，其余默认 ENTREZID）
 go_keytype <- if (startsWith(species_lower, "tair") || species_lower == "at" || species_lower == "arabidopsis") {
   "TAIR"
@@ -455,9 +520,11 @@ run_enrichment <- function(gene_list, group_name, group_outdir) {
           p_dot <- dotplot(go_result, showCategory = n_show, title = paste(group_name, "- GO", ont))
           ggsave(file.path(group_outdir, paste0("GO_", ont, "_dotplot.pdf")), p_dot, width = 10, height = 8)
           
-          cat("    GO", ont, ":", nrow(result_df), "个显著条目\n")
+          cat("    GO", ont, ":", nrow(result_df), "个显著条目",
+              "（输入", length(go_result@gene), "个基因可映射到 GO 注释）\n")
         } else if (!is.null(go_result)) {
-          cat("    GO", ont, ": 无显著富集\n")
+          cat("    GO", ont, ": 无显著富集",
+              "（输入", length(go_result@gene), "个基因可映射到 GO 注释）\n")
           write.csv(data.frame(Message = "No significant enrichment"),
                     file.path(group_outdir, paste0("GO_", ont, "_enrichment.csv")), row.names = FALSE)
         }
@@ -557,36 +624,79 @@ run_enrichment <- function(gene_list, group_name, group_outdir) {
   
   # ---- KEGG 富集 ----
   if (opt$run_kegg) {
-    # KEGG 只要 NCBI/Entrez ID，不依赖 OrgDb：无 OrgDb 的物种也能跑
+    # 注释在 main 里已预取（load_kegg），这里只用本地数据，不联网
     if (is.null(kegg_org)) {
       reason <- "未知物种的 KEGG 代码"
+      cat("  跳过 KEGG 分析:", reason, "\n")
+      write.csv(data.frame(Message = paste("Skipped:", reason)),
+                file.path(group_outdir, "KEGG_pathway_enrichment.csv"), row.names = FALSE)
+    } else if (is.null(kegg_data)) {
+      reason <- "KEGG 注释下载失败"
       cat("  跳过 KEGG 分析:", reason, "\n")
       write.csv(data.frame(Message = paste("Skipped:", reason)),
                 file.path(group_outdir, "KEGG_pathway_enrichment.csv"), row.names = FALSE)
     } else {
       cat("  运行 KEGG 分析...\n")
     tryCatch({
-      kegg_result <- enrichKEGG(
+      # 先拿全表（不设阈值），自己按阈值过滤：能报出「输入里多少基因有
+      # 通路注释」和「p 显著但 q 未过」的通路，这两项是判断 KEGG 结果
+      # 偏少时到底是数据问题还是注释覆盖问题的依据。
+      kegg_all <- enricher(
         gene          = gene_list_norm,
-        organism      = kegg_org,
+        TERM2GENE     = kegg_data$t2g,
+        TERM2NAME     = kegg_data$t2n,
         pAdjustMethod = "BH",
-        pvalueCutoff  = opt$pvalue_cutoff,
-        qvalueCutoff  = opt$qvalue_cutoff,
+        pvalueCutoff  = 1,
+        qvalueCutoff  = 1,
         minGSSize     = opt$min_gs_size,
         maxGSSize     = opt$max_gs_size
       )
-      
-      if (!is.null(kegg_result) && nrow(as.data.frame(kegg_result)) > 0) {
-        result_df <- as.data.frame(kegg_result)
+      all_df <- as.data.frame(kegg_all)
+      n_in <- length(unique(gene_list_norm))
+      if (nrow(all_df) > 0) {
+        hit_genes <- unique(unlist(strsplit(all_df$geneID, "/")))
+        bg_n <- suppressWarnings(as.integer(sub("^.*/", "", all_df$BgRatio[1])))
+        cat(sprintf("  输入 %d 个基因，其中 %d 个有 %s 通路注释（%.1f%%），背景 %d 个\n",
+                    n_in, length(hit_genes), kegg_org,
+                    100 * length(hit_genes) / max(1, n_in),
+                    ifelse(is.na(bg_n), 0L, bg_n)))
+        write.csv(all_df, file.path(group_outdir, "KEGG_pathway_enrichment_all.csv"),
+                  row.names = FALSE)
+      } else {
+        cat(sprintf("  输入 %d 个基因，没有一个命中 %s 的通路注释\n", n_in, kegg_org))
+      }
+
+      q_col <- all_df$qvalue
+      if (length(q_col) && all(is.na(q_col))) q_col <- all_df$p.adjust
+      sig_idx <- which(all_df$pvalue <= opt$pvalue_cutoff &
+                       !is.na(q_col) & q_col <= opt$qvalue_cutoff)
+
+      if (length(sig_idx) > 0) {
+        result_df <- all_df[sig_idx, , drop = FALSE]
         write.csv(result_df, file.path(group_outdir, "KEGG_pathway_enrichment.csv"), row.names = FALSE)
-        
+
+        kegg_result <- kegg_all
+        kegg_result@result <- result_df
+        rownames(kegg_result@result) <- result_df$ID
+
         n_show <- min(opt$top_n, nrow(result_df))
         p_bar <- barplot(kegg_result, showCategory = n_show, title = paste(group_name, "- KEGG Pathway"))
         ggsave(file.path(group_outdir, "KEGG_barplot.pdf"), p_bar, width = 10, height = 8)
         p_dot <- dotplot(kegg_result, showCategory = n_show, title = paste(group_name, "- KEGG Pathway"))
         ggsave(file.path(group_outdir, "KEGG_dotplot.pdf"), p_dot, width = 10, height = 8)
-        
-        cat("    KEGG:", nrow(result_df), "个显著通路\n")
+
+        cat("    KEGG:", nrow(result_df), "个显著通路",
+            if (nrow(all_df) > nrow(result_df))
+              sprintf("（全表 %d 条，其余未过 p<%s 且 q<%s）", nrow(all_df),
+                      opt$pvalue_cutoff, opt$qvalue_cutoff) else "", "\n")
+      } else if (nrow(all_df) > 0) {
+        n_p <- sum(all_df$pvalue <= opt$pvalue_cutoff, na.rm = TRUE)
+        cat("    KEGG: 无显著富集",
+            if (n_p > 0)
+              sprintf("（有 %d 条 p<%s，但未过 q<%s；全表见 KEGG_pathway_enrichment_all.csv）",
+                      n_p, opt$pvalue_cutoff, opt$qvalue_cutoff) else "", "\n")
+        write.csv(data.frame(Message = "No significant enrichment; see KEGG_pathway_enrichment_all.csv"),
+                  file.path(group_outdir, "KEGG_pathway_enrichment.csv"), row.names = FALSE)
       } else {
         cat("    KEGG: 无显著富集\n")
         write.csv(data.frame(Message = "No significant enrichment"),
