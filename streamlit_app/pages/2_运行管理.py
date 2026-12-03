@@ -85,15 +85,17 @@ def build_project_targets(proj):
     return rt.project_targets(proj)
 
 
-def run_snakemake_dryrun(targets, cores=8):
+def run_snakemake_dryrun(targets, cores=8, extra_args=None):
     """对指定目标执行 dry-run 并返回输出（Snakemake 7.32：目标文件用位置参数）
 
     --config 必须用等号形式：空格形式会把后面的目标文件一并吃成 config 值。
+    extra_args 放在目标文件之后：--forcerun 的 nargs="+" 会一直吃到下一个
+    以 - 开头的参数，放到前面会把手里的目标文件全当成规则名。
     """
     try:
         result = subprocess.run(
             ["snakemake", "-n", "-c", str(int(cores)),
-             f"--config=threads={int(cores)}", *targets],
+             f"--config=threads={int(cores)}", *targets, *(extra_args or [])],
             capture_output=True,
             text=True,
             cwd=BASE_DIR,
@@ -672,16 +674,73 @@ with col1:
     )
 
 with col2:
-    run_mode = st.selectbox("运行模式", ["正常运行", "Dry-run（仅预览）", "强制全部重跑"])
+    run_mode = st.selectbox(
+        "运行模式",
+        ["正常运行", "Dry-run（仅预览）", "强制全部重跑", "从指定模块开始重跑"],
+        key="run_mode",
+        help="「从指定模块开始重跑」：所选模块及其后已启用模块全部重跑；起始模块之前的模块"
+             "不进本次 DAG（--allowed-rules），已有结果直接当输入读取，不会被重算。",
+    )
 
 with col3:
-    extra_args = st.text_input("额外参数", placeholder="例如: --until analyse_deeptools")
+    extra_args = st.text_input("额外参数", key="extra_args",
+                               placeholder="例如: --until analyse_deeptools")
+
+# 起始模块：只列本项目启用的模块，按管线顺序（1 → 6）
+_start_choices = [m for m in rt.MODULE_ORDER if m in _sel_enabled]
+_resume_mods: list[str] = []
+_resume_start = ""
+_resume_targets: list[str] = []
+_resume_missing: list[str] = []
+if run_mode == "从指定模块开始重跑":
+    if _start_choices:
+        _resume_start = st.selectbox(
+            "起始模块（该模块及其后所有已启用模块都会重跑）",
+            _start_choices,
+            format_func=lambda m: f"{m} · {rt.MODULE_LABELS.get(m, m)}",
+            key=f"resume_start_{selected_idx}",
+        )
+        _resume_mods = _start_choices[_start_choices.index(_resume_start):]
+        _resume_targets = rt.project_targets(selected_proj, only_modules=_resume_mods)
+        _resume_missing = rt.resume_missing_inputs(selected_proj, _resume_start)
+        _rules_preview = rt.resume_rules(_resume_mods)
+        st.caption("将强制重跑：" + " → ".join(
+            f"{m}（{rt.MODULE_LABELS.get(m, m)}）" for m in _resume_mods)
+            + f"，共 {len(_rules_preview)} 条规则")
+        st.caption("起始模块之前的模块本次不进 DAG（`--allowed-rules`）："
+                   "已有结果直接当输入文件读取，不重算、不改时间戳。")
+        if _resume_missing:
+            st.error(
+                "上游产物缺失，从该模块起跑会在构建 DAG 时直接失败（不会自动补跑上游）：\n\n"
+                + "\n".join(f"- `{p}`" for p in _resume_missing)
+                + "\n\n先把这些模块正常跑完，或把起始模块往前选。")
+    else:
+        st.warning("该项目没有启用任何模块，无法从指定模块重跑。")
+
+
+def _run_targets() -> list[str]:
+    """本次要构建的目标：从指定模块重跑时只用该模块及之后的 marker。"""
+    return _resume_targets or _sel_targets
+
+
+def _resume_args() -> list[str]:
+    """从指定模块重跑时要追加到 snakemake 命令的参数；其他模式返回空。
+
+    --allowed-rules 在构建 DAG 前就把起始模块之前的规则摘掉，上游因此不会
+    因脚本或配置比 marker 新而被顺带重算（这一点 --rerun-triggers 管不住：
+    Snakemake 7.32 的 mtime 检查不读该选项，实测上游仍会重跑）。
+    --forcerun 再确保所选模块即使已完成也重新执行。两个参数都是 nargs="+"，
+    必须相邻放在目标文件之后，否则会把目标文件吃成规则名。
+    """
+    rules = rt.resume_rules(_resume_mods)
+    return ["--allowed-rules", *rules, "--forcerun", *rules] if rules else []
+
 
 # Dry-run 预览（仅预览所选项目的 DAG）
 if st.button("预览将执行的任务 (dry-run)", key="dryrun", disabled=_sel_blocked):
     with st.spinner("正在分析 DAG..."):
-        output = run_snakemake_dryrun(_sel_targets, cores)
-    st.caption(f"snakemake -n -c {int(cores)} {' '.join(_sel_targets)}")
+        output = run_snakemake_dryrun(_run_targets(), cores, _resume_args())
+    st.caption(f"snakemake -n -c {int(cores)} {' '.join(_run_targets())} {' '.join(_resume_args())}")
     st.code(output, language="text")
 
 # 正式运行
@@ -718,17 +777,24 @@ _pending_modules = rt.progress_summary(selected_proj)["pending_modules"]
 # ——运行前确认摘要：高影响操作点击前可快速核对范围——
 with st.container(border=True):
     section_title("运行前确认摘要")
-    render_html_list([
+    _summary_rows = [
         list_row(main="项目",
                  sub_html=code_html(f"{selected_proj['species']} / {selected_proj['experiment']}")),
         list_row(main="配置最后修改", sub=_cfg_mtime),
         list_row(main="将执行的模块",
                  sub="、".join(f"{rt.MODULE_LABELS.get(m, m)}（{m}）" for m in _sel_enabled) or "无"),
-        list_row(main="目标文件数量", sub=f"{len(_sel_targets)} 个 marker"),
+        list_row(main="目标文件数量", sub=f"{len(_run_targets())} 个 marker"),
         list_row(main="运行模式",
                  sub="Dry-run（仅预览，不会执行任务）" if run_mode == "Dry-run（仅预览）" else run_mode),
-        list_row(main="待完成模块", sub="、".join(_pending_modules) or "无（启用模块均已完成）"),
-    ])
+    ]
+    if _resume_mods:
+        _summary_rows.append(list_row(
+            main="强制重跑范围",
+            sub=" → ".join(f"{rt.MODULE_LABELS.get(m, m)}（{m}）" for m in _resume_mods)
+                + f"，{len(rt.resume_rules(_resume_mods))} 条规则；"
+                + "之前的模块不进本次 DAG"))
+    _summary_rows.append(list_row(main="待完成模块", sub="、".join(_pending_modules) or "无（启用模块均已完成）"))
+    render_html_list(_summary_rows)
 
 dry_first = st.checkbox(
     "启动前先自动执行 dry-run 预览，核对确认摘要后再决定启动（推荐，防误运行）",
@@ -739,13 +805,15 @@ dry_first = st.checkbox(
 def _build_cmd():
     # --config 用等号形式，否则 argparse 会把后面的目标文件当成 config 值吃掉
     cmd = ["snakemake", "-c", str(int(cores)),
-           f"--config=threads={int(cores)}", *_sel_targets]
+           f"--config=threads={int(cores)}", *_run_targets()]
     if run_mode == "Dry-run（仅预览）":
         cmd.insert(1, "-n")
     elif run_mode == "强制全部重跑":
         cmd.append("--forceall")
+    # 额外参数先放，再放 --forcerun：后者的 nargs="+" 会一直吃到下一个以 - 开头的参数
     if extra_args.strip():
         cmd.extend(extra_args.strip().split())
+    cmd.extend(_resume_args())
     return cmd
 
 
@@ -833,17 +901,17 @@ button_label = (
 )
 if st.button(
     button_label, type="primary",
-    disabled=_disable_launch or bool(st.session_state.get("pending_launch")),
+    disabled=_disable_launch or bool(st.session_state.get("pending_launch")) or bool(_resume_missing),
 ):
     cmd = _build_cmd()
     if run_mode == "Dry-run（仅预览）":
         with st.spinner("正在分析 DAG..."):
-            output = run_snakemake_dryrun(_sel_targets, cores)
+            output = run_snakemake_dryrun(_run_targets(), cores, _resume_args())
         st.code(output[-6000:], language="text")
     elif dry_first:
         # 两段式：先预览，写入 pending_launch 后重跑展示确认摘要
         with st.spinner("启动前先执行 dry-run 预览…"):
-            output = run_snakemake_dryrun(_sel_targets, cores)
+            output = run_snakemake_dryrun(_run_targets(), cores, _resume_args())
         _m = _re.search(r"total\s+(\d+)", output)
         st.session_state.pending_launch = {
             "cmd": cmd, "preview": output[-4000:], "jobs": _m.group(1) if _m else "?",
@@ -893,7 +961,8 @@ st.subheader("常用命令")
 st.markdown("""
 | 场景 | 命令 |
 |------|------|
-| 仅重跑 4 模块 | `snakemake -c 8 --forcerun analyse_peakcalling analyse_deeptools analyse_annoChIPPeaks_all` |
+| 从 5 模块起重跑（上游不重算） | `snakemake -c 8 result/TAIR10/314Com5/5_gsea/gsea_finished.txt result/TAIR10/314Com5/6_motif/motif_finished.txt --allowed-rules gsea_analysis motif_analysis --forcerun gsea_analysis motif_analysis` |
+| 从 4 模块起重跑 | 选上方「运行模式 → 从指定模块开始重跑」，页面自动拼好 `--allowed-rules` + `--forcerun` |
 | 解锁目录 | `snakemake --unlock` |
 | 清除元数据 | `snakemake --cleanup-metadata result/TAIR/314Com5/3_ChIPseq/step1_finished.txt` |
 | 仅跑 deeptools | `snakemake -c 8 --until analyse_deeptools` |

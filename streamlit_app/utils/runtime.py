@@ -832,14 +832,71 @@ MODULE_LABELS = {
     "4_analyse": "Peak/注释/DeepTools", "5_gsea": "GSEA", "6_motif": "Motif",
 }
 
+# 顶层模块 -> snakemake 规则名（「从指定模块开始重跑」同时用 --allowed-rules
+# 和 --forcerun 传给它）
+# 4_analyse 由 7 个规则组成，必须列全：只列其中一个不会带动同模块其他规则。
+MODULE_RULES: dict[str, list[str]] = {
+    "1_download": ["download_data_project"],
+    "2_QC":       ["QC_trim_galore"],
+    "3_ChIPseq":  ["ChIPseq_step1", "ChIPseq_step2_bamtobw"],
+    "4_analyse":  ["analyse_peakcalling", "analyse_annoChIPPeaks_single",
+                   "analyse_annoChIPPeaks_all", "analyse_deeptools",
+                   "analyse_consensus_peaks", "analyse_replicate_qc",
+                   "analyse_anno_consensus"],
+    "5_gsea":     ["gsea_analysis"],
+    "6_motif":    ["motif_analysis"],
+}
 
-def project_targets(proj: dict) -> list[str]:
-    """项目启用模块对应的全部 marker 目标文件（相对项目根）。"""
+
+def resume_rules(modules: list[str] | tuple[str, ...]) -> list[str]:
+    """要重跑的模块序列 -> 该序列覆盖的规则名（去重保序）。
+
+    同时用于 --allowed-rules 与 --forcerun：前者把起始模块之前的规则从 DAG
+    里摘掉（上游不重算），后者保证所选模块即使已完成也重新执行。
+    """
+    out: list[str] = []
+    for m in modules:
+        for r in MODULE_RULES.get(m, []):
+            if r not in out:
+                out.append(r)
+    return out
+
+
+# 模块的无条件依赖 marker：从该模块起重跑时，这些文件必须已存在。
+# 上游规则已被 --allowed-rules 摘掉，不会再替它们生成，缺了就直接报
+# Missing input files。3_ChIPseq 对 2_QC 的依赖有条件分支，不列在表里。
+RESUME_REQUIRES: dict[str, list[str]] = {
+    "4_analyse": ["result/{s}/{e}/3_ChIPseq/step1_finished.txt"],
+    "5_gsea":    ["result/{s}/{e}/4_analyse/annoChIPPeaks_finished.txt",
+                  "result/{s}/{e}/4_analyse/anno_consensus_finished.txt"],
+    "6_motif":   ["result/{s}/{e}/4_analyse/consensus_finished.txt",
+                  "result/{s}/{e}/4_analyse/peakcalling_finished.txt"],
+}
+
+
+def resume_missing_inputs(proj: dict, start_module: str) -> list[str]:
+    """从 start_module 起重跑前，返回缺失的上游 marker（相对项目根）。"""
+    s, e = proj["species"], proj["experiment"]
+    return [
+        t.format(s=s, e=e)
+        for t in RESUME_REQUIRES.get(start_module, [])
+        if not _exists_any(t.format(s=s, e=e))
+    ]
+
+
+def project_targets(proj: dict, only_modules: list[str] | tuple[str, ...] | None = None) -> list[str]:
+    """项目 marker 目标文件（相对项目根）。
+
+    only_modules 非空时只取这些模块的 marker：从第 N 个模块重跑时，上游
+    marker 不能再当目标——产生它们的规则已被 --allowed-rules 摘掉，留着
+    会触发 MissingRuleException。
+    """
     s, e = proj["species"], proj["experiment"]
     mods = proj.get("modules", {}) or {}
+    only = set(only_modules) if only_modules else None
     out: list[str] = []
     for m in MODULE_ORDER:
-        if mods.get(m, False):
+        if mods.get(m, False) and (only is None or m in only):
             out.extend(t.format(s=s, e=e) for t in MODULE_TARGETS[m])
     return out
 
