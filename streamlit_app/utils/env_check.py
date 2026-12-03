@@ -93,8 +93,75 @@ _VER_RE = re.compile(r"(\d+(?:\.\d+)+)")
 _CLASS_TO_JAVA = 44
 
 
-def _probe_version(exe: str, args: List[str], timeout: int = 12) -> tuple[str, str]:
+def _java_major(java: str) -> int:
+    """java 主版本号，解析不出来回 0。Java 8 及以前报 "1.8.0_362"。"""
+    try:
+        r = subprocess.run([java, "-version"], capture_output=True, text=True,
+                           timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    out = (r.stderr or "") + (r.stdout or "")
+    m = (re.search(r'version\s+"1\.(\d+)', out)
+         or re.search(r'version\s+"(\d+)', out))
+    return int(m.group(1)) if m else 0
+
+
+def _picard_java_home(exe: str) -> Optional[str]:
+    """找 picard 同 prefix 自带的那份 JVM（≥17），复刻 3_1_ChIPseq.pl 的做法。
+
+    conda 的 picard wrapper 挑 java 的顺序是 JAVA_HOME > 同 prefix 自带的 JVM，
+    所以系统 JAVA_HOME 指着 JDK 8/11 时会把配套的 JDK 盖掉，`picard --version`
+    当场抛 UnsupportedClassVersionError。但流程里的 3_1_ChIPseq.pl 在真正调用前
+    会把 JAVA_HOME 钉到自带 JVM——于是**分析本身完全正常**，只有这里裸着探测
+    才失败，UI 就误报「跑不起来」。检测口径必须和真实调用对齐。
+
+    不能对 exe 取 realpath：<prefix>/bin/picard 是指向
+    share/picard-3.5.0-0/picard 的软链，解引用后 dirname 两次落到 share/，
+    就不在 <prefix>/lib/jvm 上了。
+    """
+    prefix = os.path.dirname(os.path.dirname(exe))     # <prefix>/bin/picard
+    for cand in (os.path.join(prefix, "lib", "jvm"), prefix):
+        java = os.path.join(cand, "bin", "java")
+        if (os.path.isfile(java) and os.access(java, os.X_OK)
+                and _java_major(java) >= 17):
+            return cand
+    return None
+
+
+def _conda_pkg_version(exe: str) -> str:
+    """从 conda 安装目录名兜底取版本：.../share/picard-3.5.0-0/picard → 3.5.0。
+
+    picard 3.x 的 PicardCommandLine 不接受任何版本参数（-h / -version /
+    --version 一律打 usage），探不到版本号，只能靠目录名。非 conda 布局回空。
+    """
+    parent = os.path.basename(os.path.dirname(os.path.realpath(exe)))
+    m = re.match(r"^[A-Za-z0-9_.+]+-(\d+\.\d+(?:\.\d+)*)-\d+$", parent)
+    return m.group(1) if m else ""
+
+
+def _probe_env(name: str, path: str) -> Optional[Dict[str, str]]:
+    """个别命令要用与流程一致的运行时环境去探测，否则会误报。
+
+    目前只有 picard：它的 wrapper 优先用 JAVA_HOME，而 3_1_ChIPseq.pl 在真正
+    调用前会把 JAVA_HOME 钉到 conda 自带 JVM。这里照做，不然系统里那个老 JDK
+    会让检测失败、而真跑流程反而没事。
+    """
+    if name != "picard":
+        return None
+    jh = _picard_java_home(path)
+    if not jh:
+        return None
+    env = dict(os.environ)
+    env["JAVA_HOME"] = jh
+    return env
+
+
+def _probe_version(exe: str, args: List[str], timeout: int = 12,
+                   env: Optional[Dict[str, str]] = None) -> tuple[str, str]:
     """运行 `<exe> <args>`，返回 (版本号, 跑不起来的原因)。
+
+    `env` 只在需要覆写运行时环境时传（见 `_probe_env`）：默认继承当前进程，
+    也就是和 UI 进程一样的视图。
 
     版本号只扫描前几行非空输出：支持 --version/-version 的工具版本一般都在首行；
     不支持的工具会打整页 usage（里面全是无关数字），限定行数可避免误抓。
@@ -105,7 +172,7 @@ def _probe_version(exe: str, args: List[str], timeout: int = 12) -> tuple[str, s
     """
     try:
         r = subprocess.run([exe, *args], capture_output=True, text=True,
-                           timeout=timeout)
+                           timeout=timeout, env=env)
     except (OSError, subprocess.SubprocessError):
         return "", ""
     out = (r.stdout or "") + "\n" + (r.stderr or "")
@@ -144,7 +211,13 @@ def check_tools() -> List[Dict]:
         for name, vargs in items:
             path = env_paths.resolved_tool_path(name)
             present = path is not None
-            version, note = _probe_version(path, vargs) if present else ("", "")
+            version, note = ("", "")
+            if present:
+                version, note = _probe_version(path, vargs,
+                                               env=_probe_env(name, path))
+                if not version and not note and name == "picard":
+                    # picard 不带任何可用的版本参数，只能从安装目录名兜底
+                    version = _conda_pkg_version(path)
             rows.append({
                 "group": group, "name": name, "present": present,
                 "path": path, "version": version, "note": note,

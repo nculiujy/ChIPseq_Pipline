@@ -83,6 +83,7 @@ r = report["r"]
 # ---------------------------------------------------------------------------
 n_tools_missing = len(report["missing_tools"])
 n_r_missing = len(report["missing_r"])
+broken = report.get("broken_tools") or []
 if report["ok"]:
     status_bar("✅ 当前环境满足分析要求：核心命令与 R 包均已就位", "ok",
                meta=f"runtime={meta['runtime']} · R {r.get('r_version') or '-'} · Python {meta['python']}")
@@ -90,6 +91,12 @@ else:
     parts = []
     if n_tools_missing:
         parts.append(f"缺 {n_tools_missing} 个命令")
+    # broken_tools 是「命令找到了但跑不起来」（典型：java 版本不够，picard 起不来）。
+    # 它同样会让 report["ok"] 为 False，却一直没被写进横幅——只缺它的时候，
+    # 横幅就是一句「⚠ 当前环境尚不满足分析要求：」冒号后面空空如也，
+    # 用户根本不知道到底哪里不对。
+    if broken:
+        parts.append("、".join(broken) + " 跑不起来")
     if not r["available"]:
         parts.append("未找到 Rscript")
     elif n_r_missing:
