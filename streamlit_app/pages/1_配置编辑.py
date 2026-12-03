@@ -2020,7 +2020,7 @@ with tab5:
             min_value=0.001, max_value=1.0,
             value=float(gsea.get("pvalue_cutoff", 0.05)),
             step=0.01, format="%.3f",
-            help="富集分析的 p-value 截断值（BH 多重校正前）",
+            help="富集分析的 p-value 截断值（BH 多重校正前）；与 q-value 一起决定报告哪些条目",
         )
     with col2:
         qvalue_cutoff = st.number_input(
@@ -2028,7 +2028,7 @@ with tab5:
             min_value=0.01, max_value=1.0,
             value=float(gsea.get("qvalue_cutoff", 0.2)),
             step=0.05, format="%.2f",
-            help="BH 校正后的 FDR 阈值，通常设为 0.2",
+            help="BH 校正后的 FDR 阈值；只决定报告哪些条目，不影响 p 值与富集倍数",
         )
 
     st.markdown("---")

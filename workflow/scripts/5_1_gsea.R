@@ -545,7 +545,9 @@ run_enrichment <- function(gene_list, group_name, group_outdir) {
           cat("    GO", ont, ": 无显著富集 （输入", length(go_all@gene), "个基因可映射到 GO 注释；",
               sprintf("全表 %d 条，p<%s 的有 %d 条", nrow(all_df), opt$pvalue_cutoff, n_p),
               if (n_p > 0)
-                sprintf("但未过 q<%s（按 p.adjust<%s 计 %d 条），见 GO_%s_enrichment_all.csv，可放宽 qvalue_cutoff", opt$qvalue_cutoff, opt$pvalue_cutoff, n_padj, ont)
+                sprintf("但未过 q<%s（按 p.adjust<%s 计 %d 条），全表见 GO_%s_enrichment_all.csv%s",
+                        opt$qvalue_cutoff, opt$pvalue_cutoff, n_padj, ont,
+                        if (opt$qvalue_cutoff < 1) "，可将 qvalue_cutoff 放宽" else "")
               else "", "）\n")
           write.csv(data.frame(Message = "No significant enrichment"),
                     file.path(group_outdir, paste0("GO_", ont, "_enrichment.csv")), row.names = FALSE)
