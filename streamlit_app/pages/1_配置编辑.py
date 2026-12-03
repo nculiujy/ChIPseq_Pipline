@@ -31,7 +31,7 @@ from utils.ui_theme import (  # noqa: E402
     log_console,
 )
 from utils import runtime as rt  # noqa: E402
-from utils import env_paths, meme_setup  # noqa: E402
+from utils import env_paths, meme_setup, orgdb_helper as oh  # noqa: E402
 
 from utils.version import APP_FULL_NAME  # noqa: E402
 
@@ -272,6 +272,31 @@ def species_label(name):
     """
     sp, src = rt.split_variant(name)
     return f"{sp} · {src}" if src else name
+
+
+def _orgdb_env_hint(pkg):
+    """提示当前分析环境里有没有这个 OrgDb，没有就指路到物种注释页。
+
+    只查文件系统（orgdb_helper.package_status），不启 R：配置页每个项目都会
+    调一次，启 Rscript 会明显卡。
+    """
+    pkg = (pkg or "").strip()
+    if not pkg:
+        st.caption("OrgDb 留空：模块 5 只做 KEGG，GO 富集跳过")
+        return
+    stt = oh.package_status(pkg)
+    if stt["ok"]:
+        ver = f" {stt['version']}" if stt["version"] else ""
+        # 首选库就是分析环境自带的那个，路径又长又没信息量；别的库才标出来便于排查
+        where = "" if stt["lib"] == oh.r_lib_dir() else f"，位于 `{stt['lib']}`"
+        st.caption(f"当前分析环境已装 `{pkg}`{ver}{where}")
+        return
+    lib = oh.r_lib_dir()
+    st.warning(
+        f"当前分析环境里没有 `{pkg}`，模块 5 的 GO 富集会跳过（KEGG 另走 organism code，不受影响）。"
+        + (f"\n\nR 库目录：`{lib}`" if lib else "\n\n未找到 Rscript，分析环境可能还没建好。")
+        + "\n\n需要的话到「物种注释 → OrgDb 构建 / ID 映射」自己构建或安装；"
+          "装好后回到本页刷新，这里会变成已装。")
 
 
 def get_bowtie2_dirs(species):
@@ -1038,6 +1063,7 @@ with tab2:
                 )
                 if _org_auto and not _cur_orgdb:
                     st.caption(f"catalog 已按物种绑定 OrgDb：`{_org_auto}`")
+                _orgdb_env_hint(st.session_state.get(f"orgdb_{i}", _cur_orgdb or _org_auto))
 
                 st.markdown("**模块开关：**")
                 modules = proj.get("modules", {})
@@ -1253,6 +1279,7 @@ with tab2:
                     "peak 到基因的注释不受影响。自己建了包可以填在这里"
                 )
                 new_orgdb = st.text_input("OrgDb（可留空）", key=f"new_orgdb_{new_species}")
+            _orgdb_env_hint(st.session_state.get(f"new_orgdb_{new_species}", new_orgdb))
 
         submitted = st.form_submit_button("添加项目")
         if submitted and new_experiment:

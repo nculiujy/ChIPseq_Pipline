@@ -17,7 +17,7 @@ CHIPSEQ_RUNTIME=conda ./bootstrap.sh --full
 可选环境变量：
 
 - `CHIPSEQ_SKIP_R=1`：只装命令行工具，跳过 R 包
-- `CHIPSEQ_R_ANNO=1`：一并预装 TxDb/OrgDb 注释数据库（体积大）
+- `CHIPSEQ_R_ANNO=1`：一并预装 6 个 TxDb/OrgDb 注释数据库（体积大；不加也行，缺哪个再在面板里按物种装）
 - `CHIPSEQ_CRAN_MIRROR=<URL>`：换 CRAN 镜像
 
 装完若 `chipseq-app` 命令找不到，把 `~/.local/bin` 加进 PATH：
@@ -34,6 +34,8 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
 2. 打开面板，在 **⚙️ 配置编辑** 页填写：
    - **项目**：物种、实验名、原始数据目录、bowtie2 索引前缀、TxDb/OrgDb
    - **样本表**（`metadata.csv`）：IP 样本、Input、分组
+
+   TxDb/OrgDb 填好或按物种自动绑定后，配置页会直接标出当前分析环境里有没有这个包。没有就到 **🧬 物种注释** 页的「OrgDb 构建 / ID 映射」安装官方包或自建，装完回配置页刷新即变已装。
 3. 基因组与 bowtie2 索引在 **🧬 物种注释** 页按需下载（几百 MB ～ 数 GB，不入 git）。
 
 `config/`、`workflow/anno/`、`workflow/resources/`、`result/`、`logs/` 均在 `.gitignore` 中，你自己的配置和数据不会被误提交。

@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -208,21 +209,103 @@ def run_r(code: str, timeout: int = 120, r_lib: str = "") -> Tuple[int, str]:
         return 126, f"Rscript 执行失败：{e}"
 
 
+def _looks_like_r_lib(p: Path) -> bool:
+    """目录是否像 R 库：至少有一个包目录带 DESCRIPTION。"""
+    try:
+        for d in p.iterdir():
+            if d.is_dir() and (d / "DESCRIPTION").is_file():
+                return True
+    except OSError:
+        pass
+    return False
+
+
+@lru_cache(maxsize=8)
+def _r_version_of(rs: str) -> str:
+    """某个 Rscript 的 <major>.<minor>；`--version` 不加载包，很快。"""
+    try:
+        proc = subprocess.run([rs, "--version"], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, timeout=10)
+        m = re.search(r"version\s+(\d+)\.(\d+)", proc.stdout or "")
+        if m:
+            return f"{m.group(1)}.{m.group(2)}"
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
+def r_major_minor() -> str:
+    """当前分析环境 R 的 <major>.<minor>，用来挑对用户库目录。"""
+    rs = rscript_path()
+    return _r_version_of(rs) if rs else ""
+
+
+def r_library_roots() -> List[Path]:
+    """可能装着 R 包的库目录，与 R 的 .libPaths() 大致一致（不启 R 主体）。
+
+    顺序：Rscript 所属环境的库 → R_LIBS_USER → R_LIBS → 用户库。
+    用户库有两种布局：~/R/<arch>-library/<ver>（R 默认）与
+    ~/R/<ver>/library（旧写法），两者都按目录内容识别。
+
+    用户库只收与当前 R 版本一致的目录：R 4.4 的包装在 4.6 环境里加载不了，
+    扫全部版本会把它们误报成“已安装”。
+    """
+    libs: List[Path] = []
+    cand = r_lib_dir()
+    if cand:
+        libs.append(Path(cand))
+    for extra in (os.environ.get("R_LIBS_USER"), os.environ.get("R_LIBS")):
+        if extra:
+            libs.extend(Path(x) for x in extra.split(os.pathsep) if x)
+    home_lib = Path.home() / "R"
+    if home_lib.is_dir():
+        ver = r_major_minor()
+
+        def _lib_ver(p: Path) -> str:
+            """~/R/<arch>-library/<ver> 取目录名；~/R/<ver>/library 取父目录名。"""
+            return p.name if re.fullmatch(r"\d+\.\d+", p.name) else p.parent.name
+
+        libs.extend(
+            p for p in sorted(home_lib.glob("*/*"))
+            if p.is_dir() and _looks_like_r_lib(p) and (not ver or _lib_ver(p) == ver)
+        )
+    out, seen = [], set()
+    for p in libs:
+        key = str(p)
+        if key not in seen and p.is_dir():
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def package_status(pkg: str) -> Dict[str, Any]:
+    """按文件系统判断某个 R 包是否已安装（不启 R，也不统计包大小）。
+
+    配置页每次渲染都要调用，所以只查 <包名>/DESCRIPTION 前几十行拿版本号。
+    返回 {ok, pkg, lib, version}；ok=False 时 lib 给出当前首选库，便于提示。
+    """
+    name = (pkg or "").strip()
+    if not name:
+        return {"ok": False, "pkg": "", "lib": "", "version": ""}
+    for root in r_library_roots():
+        desc = root / name / "DESCRIPTION"
+        if not desc.is_file():
+            continue
+        ver = ""
+        try:
+            for ln in desc.read_text(encoding="utf-8", errors="replace").splitlines()[:40]:
+                if ln.startswith("Version:"):
+                    ver = ln.split(":", 1)[1].strip()
+                    break
+        except OSError:
+            pass
+        return {"ok": True, "pkg": name, "lib": str(root), "version": ver}
+    return {"ok": False, "pkg": name, "lib": r_lib_dir(), "version": ""}
+
+
 def list_orgdb_packages(lib: str = "") -> List[Dict[str, Any]]:
     """扫描 R 库里的 org.*.db 包。纯文件系统操作，不启 R。"""
-    libs: List[Path] = []
-    if lib:
-        libs.append(Path(lib))
-    else:
-        cand = r_lib_dir()
-        if cand:
-            libs.append(Path(cand))
-        for extra in (os.environ.get("R_LIBS_USER"), os.environ.get("R_LIBS")):
-            if extra:
-                libs.extend(Path(x) for x in extra.split(os.pathsep) if x)
-        home_lib = Path.home() / "R"
-        if home_lib.is_dir():
-            libs.extend(sorted(home_lib.glob("*/library")))
+    libs: List[Path] = [Path(lib)] if lib else r_library_roots()
     seen, out = set(), []
     for L in libs:
         if not L.is_dir():
