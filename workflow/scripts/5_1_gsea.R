@@ -483,48 +483,75 @@ run_enrichment <- function(gene_list, group_name, group_outdir) {
             write.csv(data.frame(Message = paste("Skipped: no TERM2GENE for", ont)),
                       file.path(group_outdir, paste0("GO_", ont, "_enrichment.csv")), row.names = FALSE)
           } else {
-            go_result <- enricher(
+            go_all <- enricher(
               gene          = gene_list_norm,
               TERM2GENE     = t2g,
               TERM2NAME     = get_term2name(ont),
               universe      = uni,
               pAdjustMethod = "BH",
-              pvalueCutoff  = opt$pvalue_cutoff,
-              qvalueCutoff  = opt$qvalue_cutoff,
+              pvalueCutoff  = 1,
+              qvalueCutoff  = 1,
               minGSSize     = opt$min_gs_size,
               maxGSSize     = opt$max_gs_size
             )
           }
         } else {
-          go_result <- enrichGO(
+          go_all <- enrichGO(
             gene          = gene_list_norm,
             OrgDb         = orgdb,
             keyType       = go_keytype,
             ont           = ont,
             pAdjustMethod = "BH",
-            pvalueCutoff  = opt$pvalue_cutoff,
-            qvalueCutoff  = opt$qvalue_cutoff,
+            pvalueCutoff  = 1,
+            qvalueCutoff  = 1,
             minGSSize     = opt$min_gs_size,
             maxGSSize     = opt$max_gs_size,
             readable      = FALSE
           )
         }
         
-        if (!is.null(go_result) && nrow(as.data.frame(go_result)) > 0) {
-          result_df <- as.data.frame(go_result)
+        # 先拿全表再按阈值过滤：集合偏小时 BH 校正会把条目全部挡掉，
+        # 只报“无显著”会让人误以为是分析没跑通
+        all_df <- if (is.null(go_all)) data.frame() else as.data.frame(go_all)
+        if (nrow(all_df) > 0) {
+          write.csv(all_df, file.path(group_outdir, paste0("GO_", ont, "_enrichment_all.csv")), row.names = FALSE)
+        }
+        q_col <- if (nrow(all_df) > 0) all_df$qvalue else numeric(0)
+        if (length(q_col) && all(is.na(q_col))) q_col <- all_df$p.adjust
+        sig_idx <- which(all_df$pvalue <= opt$pvalue_cutoff &
+                         !is.na(q_col) & q_col <= opt$qvalue_cutoff)
+        
+        if (length(sig_idx) > 0) {
+          result_df <- all_df[sig_idx, , drop = FALSE]
           write.csv(result_df, file.path(group_outdir, paste0("GO_", ont, "_enrichment.csv")), row.names = FALSE)
           
+          go_sig <- go_all
+          go_sig@result <- result_df
+          rownames(go_sig@result) <- result_df$ID
           n_show <- min(opt$top_n, nrow(result_df))
-          p_bar <- barplot(go_result, showCategory = n_show, title = paste(group_name, "- GO", ont))
+          p_bar <- barplot(go_sig, showCategory = n_show, title = paste(group_name, "- GO", ont))
           ggsave(file.path(group_outdir, paste0("GO_", ont, "_barplot.pdf")), p_bar, width = 10, height = 8)
-          p_dot <- dotplot(go_result, showCategory = n_show, title = paste(group_name, "- GO", ont))
+          p_dot <- dotplot(go_sig, showCategory = n_show, title = paste(group_name, "- GO", ont))
           ggsave(file.path(group_outdir, paste0("GO_", ont, "_dotplot.pdf")), p_dot, width = 10, height = 8)
           
           cat("    GO", ont, ":", nrow(result_df), "个显著条目",
-              "（输入", length(go_result@gene), "个基因可映射到 GO 注释）\n")
-        } else if (!is.null(go_result)) {
+              "（输入", length(go_all@gene), "个基因可映射到 GO 注释",
+              if (nrow(all_df) > nrow(result_df))
+                sprintf("；全表 %d 条，其余未过 p<%s 且 q<%s", nrow(all_df), opt$pvalue_cutoff, opt$qvalue_cutoff)
+              else "", "）\n")
+        } else if (nrow(all_df) > 0) {
+          n_p <- sum(all_df$pvalue <= opt$pvalue_cutoff, na.rm = TRUE)
+          n_padj <- sum(all_df$p.adjust <= opt$pvalue_cutoff, na.rm = TRUE)
+          cat("    GO", ont, ": 无显著富集 （输入", length(go_all@gene), "个基因可映射到 GO 注释；",
+              sprintf("全表 %d 条，p<%s 的有 %d 条", nrow(all_df), opt$pvalue_cutoff, n_p),
+              if (n_p > 0)
+                sprintf("但未过 q<%s（按 p.adjust<%s 计 %d 条），见 GO_%s_enrichment_all.csv，可放宽 qvalue_cutoff", opt$qvalue_cutoff, opt$pvalue_cutoff, n_padj, ont)
+              else "", "）\n")
+          write.csv(data.frame(Message = "No significant enrichment"),
+                    file.path(group_outdir, paste0("GO_", ont, "_enrichment.csv")), row.names = FALSE)
+        } else if (!is.null(go_all)) {
           cat("    GO", ont, ": 无显著富集",
-              "（输入", length(go_result@gene), "个基因可映射到 GO 注释）\n")
+              "（输入", length(go_all@gene), "个基因可映射到 GO 注释）\n")
           write.csv(data.frame(Message = "No significant enrichment"),
                     file.path(group_outdir, paste0("GO_", ont, "_enrichment.csv")), row.names = FALSE)
         }
