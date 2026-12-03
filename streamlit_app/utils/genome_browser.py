@@ -540,6 +540,11 @@ def resolve_annotation(repo_root: str, species: str, index_dir: str, txdb: str,
                 _add(p, "变体目录", near=0)
 
     sp_dir = os.path.join(repo_root, "workflow", "anno", species) if species else ""
+    if not os.path.isdir(sp_dir) and "__" in (species or ""):
+        # 物种名可能是变体「<基础名>__<来源>」（配置页用这种写法区分同一物种的
+        # 不同参考），注释实际放在 workflow/anno/<基础名>/<来源>/ 下。
+        base, src = species.split("__", 1)
+        sp_dir = os.path.join(repo_root, "workflow", "anno", base, src)
     if sp_dir and os.path.isdir(sp_dir):
         for name in sorted(os.listdir(sp_dir)):
             sub = os.path.join(sp_dir, name)
@@ -613,6 +618,18 @@ def _first(d: Dict[str, str], keys: Sequence[str]) -> str:
         if v:
             return v
     return ""
+
+
+_ID_PREFIX = re.compile(r"^(?:gene|pseudogene|transcript|mrna|rna|exon|cds)[:\-]", re.I)
+
+
+def strip_id_prefix(value: str) -> str:
+    """去掉 GFF 里 ID 的类型前缀：``gene:AT1G01010`` / ``gene-AT1G01010`` → ``AT1G01010``。
+
+    Ensembl 写 ``gene:AT1G01010``，NCBI RefSeq 写 ``gene-AT1G01010``，而用户和
+    文献里只写 AT1G01010。不剥前缀的话，按基因号搜就命中不了。
+    """
+    return _ID_PREFIX.sub("", (value or "").strip()).strip()
 
 
 def anno_cache_paths(gff_path: str) -> Tuple[str, str]:
@@ -713,10 +730,16 @@ class Annotation:
         self.exons = pd.read_csv(exons_path, sep="\t", dtype={"chrom": str, "gid": str})
         for col in ("start", "end"):
             self.exons[col] = self.exons[col].astype("int64")
+        # sid：剥掉 gene:/gene- 等类型前缀的稳定 ID。查询索引同时收 name、gid、sid——
+        # Ensembl 的 gid 是 gene:AT1G01010、name 是 NAC001 这类符号，只索引前两者时
+        # 用户按 AT1G01010 搜就落空（页面报“注释里找不到基因”）。
+        self.genes["sid"] = [strip_id_prefix(str(g)) or str(g) for g in self.genes["gid"]]
         self._name_idx: Dict[str, List[int]] = {}
-        for i, (nm, gid) in enumerate(zip(self.genes["name"], self.genes["gid"])):
-            for key in {str(nm).lower(), str(gid).lower()}:
-                self._name_idx.setdefault(key, []).append(i)
+        for i, (nm, gid, sid) in enumerate(
+                zip(self.genes["name"], self.genes["gid"], self.genes["sid"])):
+            for key in {str(nm).lower(), str(gid).lower(), str(sid).lower()}:
+                if key:
+                    self._name_idx.setdefault(key, []).append(i)
 
     # ---- 基因查询 -----------------------------------------------------
     def genes_in(self, chrom: str, start: int, end: int) -> pd.DataFrame:
@@ -745,9 +768,14 @@ class Annotation:
             hit += [k for k in self._name_idx if p in k and not k.startswith(p)]
         out: List[str] = []
         for k in hit:
-            name = str(self.genes.iloc[self._name_idx[k][0]]["name"])
-            if name not in out:
-                out.append(name)
+            i = self._name_idx[k][0]
+            row = self.genes.iloc[i]
+            name = str(row["name"])
+            sid = str(row.get("sid", row["gid"]))
+            # 用户打的是基因号就回基因号，打的是符号就回符号，别张冠李戴
+            shown = sid if (sid.lower().startswith(p) and not name.lower().startswith(p)) else name
+            if shown not in out:
+                out.append(shown)
             if len(out) >= limit:
                 break
         return out
@@ -1032,7 +1060,9 @@ def _layout_lanes(genes: pd.DataFrame, view_start: int, view_end: int,
             lane = max_lanes - 1
         lane_end[lane] = max(lane_end[lane], e)
         rows.append(({
-            "name": str(g["name"]), "gid": str(g["gid"]), "start": s, "end": e,
+            "name": str(g["name"]), "gid": str(g["gid"]),
+            "sid": str(g["sid"]) if "sid" in g.index else str(g["gid"]),
+            "start": s, "end": e,
             "strand": str(g["strand"]), "clipped_l": s < view_start,
             "clipped_r": e > view_end,
         }, lane, overflow))
@@ -1217,8 +1247,13 @@ def build_figure(*, locus: Dict, rows: Sequence[Dict], anno: Optional[Annotation
             neg = g["strand"] == "-"
             tips[neg].append((xs_ if neg else xe_, y))
             if show_names:
+                # 名字用的是注释里的 Name（拟南芥 Ensembl 是 NAC001 这类符号）；
+                # 基因号与它不同时一并写出来，否则图上认不出是哪个基因。
+                _label = g["name"] or g["sid"]
+                if g["sid"] and g["name"] and g["name"] != g["sid"]:
+                    _label = f"{g['name']} ({g['sid']})"
                 fig.add_annotation(
-                    x=xs_, y=y + lane_span * 0.30, text=g["name"], showarrow=False,
+                    x=xs_, y=y + lane_span * 0.30, text=_label, showarrow=False,
                     xanchor="left", yanchor="bottom", row=gene_row, col=1,
                     font=dict(size=9, color=color), opacity=0.9,
                 )

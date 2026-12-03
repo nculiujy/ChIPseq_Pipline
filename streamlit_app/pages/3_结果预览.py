@@ -99,6 +99,14 @@ selected_proj = st.selectbox("选择项目", project_names)
 
 if selected_proj:
     species, experiment = selected_proj.split("/")
+    # 基因组浏览器的注释文件与视野是跨标签页共享的 session_state。换了项目还留着
+    # 上一份的话，会拿着 A 项目的注释去解释 B 项目的 bigWig（基因名、坐标都对不上），
+    # 而且 selectbox 的旧值不在新项目候选里。项目一变就清掉。
+    _gb_key = f"{species}/{experiment}"
+    if st.session_state.get("gb_project") != _gb_key:
+        st.session_state.gb_project = _gb_key
+        for _k in ("gb_locus", "gb_anno_path", "gb_peak_pick", "gb_peak_applied", "gb_err"):
+            st.session_state.pop(_k, None)
     # 基因浏览器要项目级的 index_dir / txdb 才能找到与 bigWig 同源的那份注释
     proj = next((p for p in projects
                  if p.get("species") == species and p.get("experiment") == experiment), {})
@@ -810,6 +818,9 @@ if selected_proj:
 
             # 把「凭什么算同源」摆到明面上：用户在图上看到的基因模型，依据就是这行
             _gb_ic = _gb_auto.get("index_contigs") or {}
+            if _gb_anno_info.get("path"):
+                st.caption(f"基因模型与基因名定位来自：`{_gb_anno_info.get('rel') or _gb_anno_info['path']}`"
+                           + ("（与比对数据库同源）" if _gb_anno_info.get("same_genome") else ""))
             if _gb_auto.get("index_fai"):
                 _gb_names = ", ".join(list(_gb_ic)[:4])
                 st.caption(
