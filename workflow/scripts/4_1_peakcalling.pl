@@ -64,6 +64,8 @@ for my $i (0 .. $#header_cols) {
 my $my_project = (defined $species && defined $experiment) ? "$species/$experiment" : "";
 
 my $processed_count = 0;
+my $skipped_other_project = 0;
+my $skipped_missing_bam = 0;
 
 while (my $line = <$IN>) {
     chomp $line;
@@ -89,6 +91,7 @@ while (my $line = <$IN>) {
         $proj =~ s/^\s+|\s+$//g;
         if ($proj ne "" && $proj ne $my_project) {
             log_message("跳过其它项目的样本对: $treat_sample vs $control_sample (project=$proj)");
+            $skipped_other_project++;
             next;
         }
     }
@@ -98,10 +101,12 @@ while (my $line = <$IN>) {
 
     unless (-e $treat_bam) {
         log_message("警告: 实验组 BAM 文件不存在: $treat_bam，跳过 $treat_sample vs $control_sample");
+        $skipped_missing_bam++;
         next;
     }
     unless (-e $control_bam) {
         log_message("警告: 对照组 BAM 文件不存在: $control_bam，跳过 $treat_sample vs $control_sample");
+        $skipped_missing_bam++;
         next;
     }
 
@@ -181,8 +186,17 @@ while (my $line = <$IN>) {
 close($IN);
 
 if ($processed_count == 0) {
-    log_message("错误: 所有样本都因找不到 BAM 文件被跳过。Peakcalling 失败！");
-    die "请检查前面的比对步骤是否成功生成了 BAM 文件。\n";
+    if ($skipped_other_project > 0 && $skipped_missing_bam == 0) {
+        log_message("错误: metadata.csv 里没有属于当前项目 $my_project 的样本对，" .
+                    "$skipped_other_project 行都属于其它项目。Peakcalling 失败！");
+        die "请到「配置编辑 → 项目与样本」给当前项目添加样本对，或核对 project 列。\n";
+    }
+    if ($skipped_missing_bam > 0) {
+        log_message("错误: 属于当前项目的样本对找不到 BAM 文件。Peakcalling 失败！");
+        die "请检查前面的比对步骤是否成功生成了 BAM 文件。\n";
+    }
+    log_message("错误: metadata.csv 里没有可用的样本对。Peakcalling 失败！");
+    die "请在「配置编辑 → 项目与样本」里配置至少一个 IP/Input 对。\n";
 }
 
 log_message("所有样本 Peak Calling 处理完成！\n");
