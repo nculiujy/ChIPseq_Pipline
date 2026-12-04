@@ -1491,7 +1491,8 @@ with tab3:
             "**比较逻辑：** Peakcalling 使用 IP vs Input 配对，而 DeepTools 比较的是 **IP 之间**。\n\n"
             "在此配置哪些 group 需要做热图/profile 对比：\n"
             "- **单组 (1 group)**：展示该组所有重复的信号分布热图\n"
-            "- **双组/多组 (≥2 groups)**：将多组 IP bigwig 放在一起做 computeMatrix + plotHeatmap 对比"
+            "- **双组/多组 (≥2 groups)**：将多组 IP bigwig 放在一起做 computeMatrix + plotHeatmap 对比\n\n"
+            "比较项按项目保存，group 只能从该项目自己的配对表里选。"
         )
 
         # 使用 session_state 管理 comparisons 列表（跨 rerun 持久化）
@@ -1500,72 +1501,106 @@ with tab3:
                 config_for_tab3.get("deeptools", {}).get("comparisons", [])
             )
 
-        # 获取当前 metadata 中的 group 列表
-        available_groups = []
-        if "group" in edited_df.columns:
-            available_groups = sorted(
-                edited_df["group"].dropna().replace("", pd.NA).dropna().unique().tolist()
-            )
+        # group 名在不同项目里可能重复（都叫 rep1），所以比较项必须绑定项目。
+        # edited_df 是所有项目的行拼在一起的，这里按 project 列拆开取各自的 group。
+        groups_by_proj = {}
+        for _proj in projects_tab3:
+            _pid = f"{_proj.get('species', '')}/{_proj.get('experiment', '')}"
+            if "project" in edited_df.columns and "group" in edited_df.columns:
+                _sub = edited_df[edited_df["project"] == _pid]
+                _g = _sub["group"].fillna("").astype(str).str.strip()
+                groups_by_proj[_pid] = sorted(_g[_g != ""].unique().tolist())
+            else:
+                groups_by_proj[_pid] = []
 
-        if not available_groups:
-            st.warning("请先在上方配对表中设置 group 列，才能配置组间比较")
-        else:
-            st.caption(f"可用 group: {', '.join(f'`{g}`' for g in available_groups)}")
+        def _comp_index(comp):
+            """比较项在 comparisons_list 里的下标，按对象身份匹配"""
+            for _i, _c in enumerate(st.session_state.comparisons_list):
+                if _c is comp:
+                    return _i
+            return -1
 
-            # 显示现有比较项
-            if st.session_state.comparisons_list:
-                st.markdown("**现有比较项：**")
-                to_delete = None
-                for idx, comp in enumerate(st.session_state.comparisons_list):
-                    comp_name = comp.get("name", f"comparison_{idx+1}")
-                    comp_groups = comp.get("groups", [])
+        for _proj in projects_tab3:
+            _pid = f"{_proj.get('species', '')}/{_proj.get('experiment', '')}"
+            _groups = groups_by_proj.get(_pid, [])
+            _own = [c for c in st.session_state.comparisons_list
+                    if str(c.get("project", "")).strip() == _pid]
+            _title = (f"**{_pid}** · {len(_own)} 个比较项"
+                      if _own else f"**{_pid}** · 未配置")
+            with st.expander(_title, expanded=bool(_own)):
+                if not _groups:
+                    st.warning("这个项目的配对表里还没有 group，先在上方样本表填 group 列")
+                    continue
+
+                st.caption("可用 group：" + "、".join(f"`{g}`" for g in _groups))
+
+                if _own:
+                    st.markdown("**现有比较项：**")
+                    _to_delete = None
+                    for _c in _own:
+                        _ci = _comp_index(_c)
+                        col1, col2, col3 = st.columns([2, 5, 1])
+                        with col1:
+                            st.text(_c.get("name", f"comparison_{_ci+1}"))
+                        with col2:
+                            st.caption(f"groups: {' vs '.join(_c.get('groups', []))}")
+                        with col3:
+                            if st.button("✕", key=f"del_comp_{_pid}_{_ci}"):
+                                _to_delete = _ci
+                    if _to_delete is not None:
+                        _removed = st.session_state.comparisons_list.pop(_to_delete)
+                        st.success(f"已删除比较: {_removed.get('name', '')}")
+                        st.rerun()
+                else:
+                    st.caption("当前无比较项")
+
+                with st.form(key=f"add_comp_{_pid}"):
+                    st.markdown("**添加新比较：**")
+                    _new_name = st.text_input(
+                        "比较名称", placeholder="如: WT_vs_OE", key=f"new_comp_name_{_pid}",
+                    )
+                    _new_groups = st.multiselect(
+                        "选择 group（≥1 组）", _groups, key=f"new_comp_groups_{_pid}",
+                        help="选 1 个 group 看该组重复的信号分布；选 ≥2 个 group 做组间对比",
+                    )
+                    _add = st.form_submit_button("添加比较")
+                if _add:
+                    if not _new_name:
+                        st.error("请输入比较名称")
+                    elif len(_new_groups) < 1:
+                        st.error("请至少选择 1 个 group")
+                    else:
+                        st.session_state.comparisons_list.append({
+                            "name": _new_name,
+                            "groups": list(_new_groups),
+                            "project": _pid,
+                        })
+                        # 清空表单输入，否则旧名称会留在框里
+                        st.session_state.pop(f"new_comp_name_{_pid}", None)
+                        st.session_state.pop(f"new_comp_groups_{_pid}", None)
+                        st.success(f"已添加比较: {_new_name}")
+                        st.rerun()
+
+        # 旧配置里的比较项没有 project 字段，对所有项目生效，单独列出便于清理
+        _legacy = [c for c in st.session_state.comparisons_list
+                   if not str(c.get("project", "")).strip()]
+        if _legacy:
+            with st.expander(f"通用比较项 · {len(_legacy)} 个（未绑定项目，对所有项目生效）"):
+                st.caption("这些是旧配置，分不清属于哪个项目。建议删除后在各项目里重新添加。")
+                _legacy_del = None
+                for _c in _legacy:
+                    _ci = _comp_index(_c)
                     col1, col2, col3 = st.columns([2, 5, 1])
                     with col1:
-                        st.text(f"{comp_name}")
+                        st.text(_c.get("name", f"comparison_{_ci+1}"))
                     with col2:
-                        st.caption(f"groups: {' vs '.join(comp_groups)}")
+                        st.caption(f"groups: {' vs '.join(_c.get('groups', []))}")
                     with col3:
-                        if st.button("", key=f"del_comp_{idx}"):
-                            to_delete = idx
-
-                # 执行删除（在循环外操作以避免 rerun 问题）
-                if to_delete is not None:
-                    removed = st.session_state.comparisons_list.pop(to_delete)
-                    st.success(f"已删除比较: {removed.get('name', '')}")
+                        if st.button("✕", key=f"del_legacy_{_ci}"):
+                            _legacy_del = _ci
+                if _legacy_del is not None:
+                    st.session_state.comparisons_list.pop(_legacy_del)
                     st.rerun()
-            else:
-                st.caption("当前无比较项，请在下方添加")
-
-            # 添加新比较
-            st.markdown("**添加新比较：**")
-            new_comp_col1, new_comp_col2 = st.columns([1, 3])
-            with new_comp_col1:
-                new_comp_name = st.text_input(
-                    "比较名称",
-                    placeholder="如: WT_vs_OE",
-                    key="new_comp_name",
-                )
-            with new_comp_col2:
-                new_comp_groups = st.multiselect(
-                    "选择 group（≥1组）",
-                    available_groups,
-                    key="new_comp_groups",
-                    help="选择 1 个 group 可查看该组重复信号分布；选择 ≥2 个 group 则做组间对比",
-                )
-
-            if st.button("添加比较", key="add_comparison"):
-                if new_comp_name and len(new_comp_groups) >= 1:
-                    st.session_state.comparisons_list.append({
-                        "name": new_comp_name,
-                        "groups": new_comp_groups,
-                    })
-                    label = ' vs '.join(new_comp_groups) if len(new_comp_groups) > 1 else new_comp_groups[0]
-                    st.success(f"已添加比较: {new_comp_name} ({label})")
-                    st.rerun()
-                elif not new_comp_name:
-                    st.error("请输入比较名称")
-                else:
-                    st.error("请至少选择 1 个 group")
 
         # ---- 统一保存按钮 ----
         st.markdown("---")
@@ -1600,12 +1635,10 @@ with tab3:
                     "min_fraction": float(consensus_frac),
                 }
 
-                # 4. 保存 comparisons 到 config.yaml（从 session_state 读取）
+                # 4. 保存 comparisons 到 config.yaml（从 session_state 读取，带 project 字段）
                 if "deeptools" not in fresh_cfg:
                     fresh_cfg["deeptools"] = {}
-                fresh_cfg["deeptools"]["comparisons"] = (
-                    st.session_state.get("comparisons_list", []) if available_groups else []
-                )
+                fresh_cfg["deeptools"]["comparisons"] = st.session_state.get("comparisons_list", [])
 
                 save_config(fresh_cfg)
 

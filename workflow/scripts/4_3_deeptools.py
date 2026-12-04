@@ -992,6 +992,18 @@ def main():
 
     # Step 3: 运行 comparisons（组间比较）
     comparisons = dt_config.get("comparisons", [])
+    # 配置页把比较项绑定到项目；没有 project 字段的旧项对所有项目生效。
+    # 不绑定的话，A 项目的 rep1 会被套到 B 项目的 rep1 上。
+    project_id = f"{args.species}/{args.experiment}"
+    _n_all = len(comparisons)
+    comparisons = [
+        c for c in comparisons
+        if not str(c.get("project", "")).strip()
+        or str(c.get("project", "")).strip() == project_id
+    ]
+    if _n_all != len(comparisons):
+        print(f"[INFO] 跳过 {_n_all - len(comparisons)} 个属于其它项目的比较项")
+
     if comparisons:
         print("\n" + "=" * 60)
         print(f"[STEP 3] Running {len(comparisons)} comparison(s)")
